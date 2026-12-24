@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -168,6 +169,7 @@ func NewSurveyor(opts *Options) (*Surveyor, error) {
 	jsAdvisoryMetrics := NewJetStreamAdvisoryMetrics(promRegistry, opts.ConstLabels)
 	jsAdvisoryManager := NewJetStreamAdvisoryManager(opts.Provider, opts.Logger, jsAdvisoryMetrics)
 	jsFsWatcher := newJetStreamAdvisoryFSWatcher(opts.Logger, jsAdvisoryManager)
+	promRegistry.MustRegister(serviceObsManager, jsAdvisoryManager)
 
 	jsConfigListMetrics := NewJetStreamConfigListMetrics(promRegistry, opts.ConstLabels)
 	jsConfigListener := NewJetStreamConfigListener(opts.Provider, opts.Logger, jsConfigListMetrics, JSConfigListenerOptions{
@@ -215,8 +217,21 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 	}, []string{"name"})
 	registry.MustRegister(reconnectCtr)
 
+	// nats.go reports every failed attempt of a connection that keeps retrying,
+	// so log only the first one until it connects, and the first one that a server
+	// turned down: that needs an operator, and may follow an outage
+	var failed, turnedDown sync.Map
+	forgetFailures := func(c *nats.Conn) {
+		failed.Delete(c)
+		turnedDown.Delete(c)
+	}
 	natsOpts := append([]nats.Option{},
+		nats.ConnectHandler(func(c *nats.Conn) {
+			forgetFailures(c)
+			opts.Logger.Infof("%s connected to NATS Deployment: %s", c.Opts.Name, c.ConnectedAddr())
+		}),
 		nats.ReconnectHandler(func(c *nats.Conn) {
+			forgetFailures(c)
 			reconnectCtr.WithLabelValues(c.Opts.Name).Inc()
 			opts.Logger.Infof("%q reconnected to %v", c.Opts.Name, c.ConnectedAddr())
 		}),
@@ -226,6 +241,7 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 			}
 		}),
 		nats.ClosedHandler(func(c *nats.Conn) {
+			forgetFailures(c)
 			opts.Logger.Infof("%q connection closing", c.Opts.Name)
 		}),
 		nats.ErrorHandler(func(c *nats.Conn, s *nats.Subscription, err error) {
@@ -235,8 +251,10 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 				opts.Logger.Warnf("Error: name=%q err=%v", c.Opts.Name, err)
 			}
 		}),
-		//TODO: this should be -1, right?
-		nats.MaxReconnects(10240),
+		// Nothing replaces a closed pooled connection, so never give up on one,
+		// not even on repeated auth errors (e.g. a rolled back password change).
+		nats.MaxReconnects(-1),
+		nats.IgnoreAuthErrorAbort(),
 	)
 
 	if opts.TLSFirst {
@@ -245,7 +263,28 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 
 	natsOpts = append(natsOpts, opts.NATSOpts...)
 
-	return newNatsConnPool(opts.Logger, natsDefaults, natsOpts)
+	cp := newNatsConnPool(natsDefaults, natsOpts)
+	cp.connectFailed = func(c *nats.Conn, user string, err error) {
+		_, logged := failed.LoadOrStore(c, struct{}{})
+		if !isNetworkError(err) {
+			_, logged = turnedDown.LoadOrStore(c, struct{}{})
+		}
+		if !logged {
+			opts.Logger.Warnf("%q could not connect with %s: %v", c.Opts.Name, user, err)
+		}
+	}
+	return cp
+}
+
+// isNetworkError returns whether a connect failed because no server could be
+// reached, and not because of credentials, TLS or a limit.
+func isNetworkError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		// TLS alerts are an OpError as well
+		return opErr.Op == "dial" || opErr.Op == "read" || opErr.Op == "write"
+	}
+	return errors.Is(err, nats.ErrNoServers) || errors.Is(err, io.EOF)
 }
 
 func (s *Surveyor) createStatszCollector() error {
@@ -454,12 +493,14 @@ func (s *Surveyor) startJetStreamAdvisories() {
 
 	fs, err := os.Stat(dir)
 	if err != nil {
-		s.logger.Warnf("could not start JetStream advisories, dir %s does not exist", dir)
+		s.jsAdvisoryFSWatcher.configErrors.record(dir, err)
+		s.logger.Errorf("could not start JetStream advisories, dir %s, error: %v", dir, err)
 		return
 	}
 
 	if !fs.IsDir() {
-		s.logger.Warnf("JetStream advisories dir %s is not a directory", dir)
+		s.jsAdvisoryFSWatcher.configErrors.record(dir, errors.New("not a directory"))
+		s.logger.Errorf("could not start JetStream advisories, %s is not a directory", dir)
 		return
 	}
 
@@ -467,11 +508,9 @@ func (s *Surveyor) startJetStreamAdvisories() {
 		s.logger.Warnf("could not start JetStream advisories filesystem watcher: %s", err)
 	}
 
-	err = filepath.WalkDir(dir, s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
-	if err != nil {
-		s.logger.Warnf("error traversing JetStream advisories dir: %s, error: %s", dir, err)
-		return
-	}
+	// the separator makes the walk follow a symlink to the directory
+	_ = filepath.WalkDir(dir+string(filepath.Separator), s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
+	s.jsAdvisoryFSWatcher.run()
 }
 
 func (s *Surveyor) startJetStreamConfigList() {
@@ -509,12 +548,14 @@ func (s *Surveyor) startServiceObservations() {
 
 	fs, err := os.Stat(dir)
 	if err != nil {
-		s.logger.Warnf("could not start service observations, dir %s does not exist", dir)
+		s.serviceObsFSWatcher.configErrors.record(dir, err)
+		s.logger.Errorf("could not start service observations, dir %s, error: %v", dir, err)
 		return
 	}
 
 	if !fs.IsDir() {
-		s.logger.Warnf("service observations dir %s is not a directory", dir)
+		s.serviceObsFSWatcher.configErrors.record(dir, errors.New("not a directory"))
+		s.logger.Errorf("could not start service observations, %s is not a directory", dir)
 		return
 	}
 
@@ -522,11 +563,9 @@ func (s *Surveyor) startServiceObservations() {
 		s.logger.Warnf("could not start service observations filesystem watcher: %s", err)
 	}
 
-	err = filepath.WalkDir(dir, s.serviceObsFSWatcher.startObservationsInDir())
-	if err != nil {
-		s.logger.Warnf("error traversing service observations dir: %s, error: %s", dir, err)
-		return
-	}
+	// the separator makes the walk follow a symlink to the directory
+	_ = filepath.WalkDir(dir+string(filepath.Separator), s.serviceObsFSWatcher.startObservationsInDir())
+	s.serviceObsFSWatcher.run()
 }
 
 func (s *Surveyor) ServiceObservationManager() *ServiceObsManager {
@@ -543,7 +582,7 @@ func (s *Surveyor) Start() error {
 	defer s.Unlock()
 
 	if s.running {
-		if s.conn != nil && s.conn.IsConnected() {
+		if s.conn != nil && !s.conn.IsClosed() {
 			// already running
 			return nil
 		}
@@ -624,6 +663,10 @@ func (s *Surveyor) Stop() {
 	s.jsAdvisoryManager.Stop()
 
 	s.jsConfigListListener.Stop()
+	if s.conn != nil {
+		s.conn.Close()
+		s.conn = nil
+	}
 
 	s.connProvider.Close(true)
 	s.running = false

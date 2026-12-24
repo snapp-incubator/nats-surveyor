@@ -2,13 +2,17 @@ package surveyor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
+	st "github.com/nats-io/nats-surveyor/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
 )
@@ -418,6 +422,72 @@ func TestStatzCollector_GoMemLimit(t *testing.T) {
 	}
 }
 
+func TestStatzCollector_GoMaxProcs(t *testing.T) {
+	stats := &server.ServerStatsMsg{
+		Server: server.ServerInfo{
+			ID:   "test-server",
+			Name: "test-server",
+		},
+		Stats: server.ServerStats{
+			MaxProcs: 4,
+		},
+	}
+
+	sc, err := NewStatzCollectorOpts(
+		WithStats(WithStatsBatch{
+			Stats: []*server.ServerStatsMsg{stats},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("error creating statz collector: %v", err)
+	}
+
+	output := gatherStatzCollectorMetrics(t, sc)
+
+	expectedMetric := "nats_core_gomaxprocs{server_cluster=\"\",server_id=\"test-server\",server_name=\"test-server\"} 4"
+	if !strings.Contains(output, expectedMetric) {
+		t.Fatalf("expected metric value not found. Expected: %s\nActual output:\n%v", expectedMetric, output)
+	}
+}
+
+func TestStatzCollector_ClientTrafficMetrics(t *testing.T) {
+	const (
+		sentMsgs  = 11
+		sentBytes = 23
+		recvMsgs  = 37
+		recvBytes = 53
+	)
+
+	stats := &server.ServerStatsMsg{
+		Server: server.ServerInfo{ID: "test-server", Name: "test-server"},
+		Stats: server.ServerStats{
+			SentToClients:       server.DataStats{MsgBytes: server.MsgBytes{Msgs: sentMsgs, Bytes: sentBytes}},
+			ReceivedFromClients: server.DataStats{MsgBytes: server.MsgBytes{Msgs: recvMsgs, Bytes: recvBytes}},
+		},
+	}
+
+	sc, err := NewStatzCollectorOpts(
+		WithStats(WithStatsBatch{Stats: []*server.ServerStatsMsg{stats}}),
+	)
+	if err != nil {
+		t.Fatalf("error creating statz collector: %v", err)
+	}
+
+	output := gatherStatzCollectorMetrics(t, sc)
+
+	want := []string{
+		`nats_core_sent_to_client_msgs_total{server_cluster="",server_id="test-server",server_name="test-server"} 11`,
+		`nats_core_sent_to_client_bytes_total{server_cluster="",server_id="test-server",server_name="test-server"} 23`,
+		`nats_core_recv_from_client_msgs_total{server_cluster="",server_id="test-server",server_name="test-server"} 37`,
+		`nats_core_recv_from_client_bytes_total{server_cluster="",server_id="test-server",server_name="test-server"} 53`,
+	}
+	for _, w := range want {
+		if !strings.Contains(output, w) {
+			t.Errorf("missing or wrong metric line:\n  want: %s\n  output:\n%v", w, output)
+		}
+	}
+}
+
 func TestStatzCollector_MetricInfos(t *testing.T) {
 	sc, err := NewStatzCollectorOpts(
 		WithStats(WithStatsBatch{
@@ -456,4 +526,77 @@ func gatherStatzCollectorMetrics(t *testing.T, sc *StatzCollector) string {
 	}
 	output := buf.String()
 	return output
+}
+
+func TestPollTime(t *testing.T) {
+	sc := st.NewJetStreamCluster(t)
+	defer sc.Shutdown()
+
+	opt := getTestOptions()
+	opt.URLs = sc.ClientURL()
+	opt.Credentials = ""
+	opt.NATSUser = "admin"
+	opt.NATSPassword = "s3cr3t!"
+	opt.ServerResponseWait = 500 * time.Millisecond
+	// Set expected to 4 to simulate situation when one of the servers is down
+	opt.ExpectedServers = 4
+	s, err := NewSurveyor(opt)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err = s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	start := time.Now()
+	output, err := PollSurveyorEndpoint(t, "http://127.0.0.1:7777/metrics", false, http.StatusOK)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	took := time.Since(start)
+	t.Logf("Response took: %v", took)
+	if took >= opt.PollTimeout+opt.ServerResponseWait {
+		t.Fatalf("PollTimeout should limit total wait time. "+
+			"PollTimeout:%v, ServerResponseWait:%v, Response took: %v",
+			opt.PollTimeout, opt.ServerResponseWait, took)
+	}
+	if !strings.Contains(output, `nats_survey_surveyed_count 3`) {
+		t.Fatalf("Expected response from 3 servers:  %v\n", output)
+	}
+
+}
+
+func consumerNames(s server.StreamDetail) []string {
+	names := make([]string, 0, len(s.Consumer))
+	for _, c := range s.Consumer {
+		names = append(names, c.Name)
+	}
+	return names
+}
+
+func TestMergeStreamDetails(t *testing.T) {
+	from := &server.AccountDetail{Streams: []server.StreamDetail{
+		{Name: "A", Consumer: []*server.ConsumerInfo{{Name: "a1"}, {Name: "a2"}, {Name: "a3"}}},
+		{Name: "C", Consumer: []*server.ConsumerInfo{{Name: "c1"}}},
+	}}
+	to := &server.AccountDetail{Streams: []server.StreamDetail{
+		{Name: "B", Consumer: []*server.ConsumerInfo{{Name: "b1"}}},
+		{Name: "A", Consumer: []*server.ConsumerInfo{{Name: "a2"}, {Name: "a4"}}},
+	}}
+
+	mergeStreamDetails(context.Background(), from, to)
+
+	var names []string
+	for _, s := range to.Streams {
+		names = append(names, s.Name)
+	}
+	if want := []string{"B", "A", "C"}; !slices.Equal(names, want) {
+		t.Fatalf("streams: got %v, want %v", names, want)
+	}
+	for i, want := range [][]string{{"b1"}, {"a2", "a4", "a1", "a3"}, {"c1"}} {
+		if got := consumerNames(to.Streams[i]); !slices.Equal(got, want) {
+			t.Fatalf("stream %s consumers: got %v, want %v", to.Streams[i].Name, got, want)
+		}
+	}
 }
