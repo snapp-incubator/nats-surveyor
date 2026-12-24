@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine3.23 AS build
+FROM golang:1.27-alpine3.24 AS build
 
 WORKDIR /go/src/nats-surveyor
 
@@ -14,7 +14,7 @@ RUN go build
 FROM alpine:latest AS osdeps
 RUN apk add --no-cache ca-certificates
 
-FROM alpine:3.23
+FROM alpine:3.24
 COPY --from=build /go/src/nats-surveyor/nats-surveyor /nats-surveyor
 COPY --from=osdeps /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
